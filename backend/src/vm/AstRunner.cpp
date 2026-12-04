@@ -40,11 +40,11 @@
 	if(true) {\
 		RetStatus tmp = (code);\
 		CE\
-		var = tmp.retval->data;\
+		var = tmp.retval.getVal();\
 	}
 //Get datatype::DataType，想要安全的获取datatype::DataType，应该使用这个宏
 
-#define CE			CATCH { return RetStatus(RetStatusErr, NullVariablePtr()); }
+#define CE			CATCH { return RetStatus(RetStatusErr, NullValue()); }
 //如果执行代码中出现异常，则抛出新的异常并覆盖原本的异常
 #define CTH(message)	CATCH { THROW(message) }
 //用于绑定函数指针
@@ -63,59 +63,55 @@ namespace stamon::vm {
 	};
 
 	/*
-	 * 由于在运行过程中，传递RetStatus就会传递Variable*
-	 * 这些Variable*中：
-	 	* 有些是为了传递而生成的（即临时Variable*）
-		* 有些是归ObjectManager管理的（即左值Variable*）
-		* 有些是不用传递的空指针（即空Variable*）
-	 * 为了保障将临时Variable*在合适的时间删除的同时
-	 * 不让空Variable*和左值Variable*被删除
-	 * 我使用了智能指针
-	 * 具体方式就是定义三个继承自智能指针类的子类：
-	 	* 左值Variable*（即LeftVariablePtr）
-		* 临时Variable*（即RightVariablePtr）
-		* 空Variable*（即NullVariablePtr）
-	 * 这三个子类会在初始化时指定销毁方式，只有RightVariablePtr会真正销毁指针
-	 * 利用这种方式，就能让AstRunner在运行过程中及时清理掉垃圾内存，减小内存泄漏
+	 * 节点函数的返回值分为两种来源：
+	 	* 左值：一个由ObjectManager管理的Variable*，可以被读写
+	 	* 右值：运算时产生的临时值，没有对应的Variable*，只能被读取，无法写入
+	 	* 特殊的，如果一个节点函数不需要返回任何值，那么会返回一个空值
+	 * 因而运行时的值引用只需一个左值变量指针和值指针来表示即可
 	 */
 
-	using VariablePtr = SmartPtr<Variable>;
-	//为了简写，使用using关键字定义（效果类似typedef）
-
-	class LeftVariablePtr : public VariablePtr {
+	class ValueRef {
+			Variable* ref;				//左值变量，非左值时该成员变量为NULL
+			datatype::DataType* value;	//值，只有在空值时才为NULL	
 		public:
-		LeftVariablePtr(Variable* ptr)
-		: VariablePtr(ptr, stamon::DestroyNothing) {}
-		//左值变量指针不需要被销毁
+
+			ValueRef(Variable* var, datatype::DataType* val)
+			: ref(var), value(val) {}
+
+			datatype::DataType* getVal() const {
+				return value;
+			}
+
+			void setVal(datatype::DataType* dt) {
+				//只有左值能被真正写入，对右值进行setVal只能改变当前所存储的右值
+				value = dt;
+				if(ref!=NULL) {
+					ref->data = dt;
+				}
+			}
 	};
 
-	class RightVariablePtr : public VariablePtr {
-		public:
-		RightVariablePtr(datatype::DataType* ptr)
-		: VariablePtr(new Variable(ptr)) {}
-		//右值变量指针需要被销毁
-	};
+	//封装这几个函数以方便创建值引用
+	ValueRef LeftValue(Variable* var) {
+		return ValueRef(var, var->data);
+	}
 
-	class NullVariablePtr : public VariablePtr {
-		public:
-		NullVariablePtr()
-		: VariablePtr(NULL, stamon::DestroyNothing) {}
-		//空变量指针不需要被销毁
-	};
+	ValueRef RightValue(datatype::DataType* dt) {
+		return ValueRef(NULL, dt);
+	}
+
+	ValueRef NullValue() {
+		return ValueRef(NULL, NULL);
+	}
 
 	class RetStatus {	//返回的状态（Return Status）
 			//这个类用于运行时
 		public:
 			int status;	//状态码
-			VariablePtr retval;	//返回值（Return-Value），无返回值时为NULL
-			RetStatus() : retval(NullVariablePtr()) {}
-			RetStatus(const RetStatus& right) : retval(right.retval) {
-				status = right.status;
-			}
-			RetStatus(int status_code, VariablePtr retvalue) 
-			: retval(retvalue) {
-				status = status_code;
-			}
+			ValueRef retval;	//返回值（Return-Value）
+			RetStatus() : status(RetStatusNor), retval(NullValue()) {}
+			RetStatus(int status_code, ValueRef retvalue)
+			: status(status_code), retval(retvalue) {}
 	};
 
 	class AstRunner {
@@ -134,8 +130,7 @@ namespace stamon::vm {
 			sfn::SFN sfn;
 			TypeCalculator typecalculator;
 
-			int RunningLineNo;
-			String RunningFileName;
+			ast::AstNode* RunningNode = NULL;
 
 			AstRunner() {
 				BIND(Program)
@@ -197,8 +192,7 @@ namespace stamon::vm {
 			}
 
 			RetStatus runAst(ast::AstNode* node) {
-				RunningLineNo = node->lineNo;
-				RunningFileName = node->filename;
+				RunningNode = node;
 
 				if(node->getType()==-1) {
 					//叶子节点
@@ -230,7 +224,7 @@ namespace stamon::vm {
 
 				manager->popScope();
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			datatype::ObjectType* initObject(datatype::ClassType* cls) {
@@ -327,9 +321,12 @@ namespace stamon::vm {
 				/*先获取容器*/
 				auto container = method->getContainer();
 
-				/*再获得形参*/
-				auto FormArg = *(method->getVal()->Children());
-				FormArg.erase(FormArg.size()-1);	//删除ast::AstBlock，只保留参数
+				//使用引用防止无意义的拷贝
+				ArrayList<ast::AstNode*>& form_args =
+				    *(method->getVal()->Children());
+
+				//形参个数不能算上结尾的ast::AstBlock节点
+				int form_arg_num = form_args.size()-1;
 
 				/*接着计算实际参数的表达式*/
 				ArrayList<datatype::DataType*> args_val;
@@ -345,7 +342,7 @@ namespace stamon::vm {
 
 					auto st = RUN(args->at(i));	//计算参数
 
-					args_val.add(st.retval->data);	//加入参数表
+					args_val.add(st.retval.getVal());	//加入参数表
 
 					OPND_PUSH(args_val[args_val.size()-1]);	//压入参数
 				}
@@ -355,14 +352,14 @@ namespace stamon::vm {
 				}
 
 				/*然后对比形参和实参的个数*/
-				if(FormArg.size()!=args_val.size()) {
+				if(form_arg_num!=args_val.size()) {
 					//形式参数个数要等于实际参数个数
 					THROW(
 						exception
 						::astrunner
 						::ArgumentsError(
 							POSITION,
-							toString(FormArg.size()),
+							toString(form_arg_num),
 							toString(args_val.size())
 						)
 					);
@@ -378,10 +375,10 @@ namespace stamon::vm {
 				}
 
 				/*存入参数*/
-				for(int i=0,len=FormArg.size(); i<len; i++) {
+				for(int i=0,len=form_arg_num; i<len; i++) {
 					manager->NewVariable(
 					    (
-					        (ast::AstLeaf*)FormArg.at(i)
+					        (ast::AstLeaf*)form_args.at(i)
 					    )
 					    ->getVal(),
 					    args_val[i]
@@ -389,26 +386,7 @@ namespace stamon::vm {
 				}
 
 				/*执行函数体*/
-				auto st = RUN(
-				              method
-				              ->getVal()
-				              ->Children()
-				              ->at(FormArg.size())
-				          );
-				/*
-				 * 这里用到了一些简便思路
-				 * 我想要运行函数体（即ast::AstBlock）
-				 * 函数体位于Children()的最后一个元素
-				 * 如果直接暴力的访问最后一个元素，那么代码要写为
-				 * method->getVal()->Children()->at(
-				 * 		method->getVal()->Children->size()-1
-				 * )
-				 * 这样太复杂了
-				 * 我注意到：
-				 * 		FormArg.size()
-				 * 		= method->getVal()->Children->size()-1
-				 * 所以以FormArg.size()访问函数体
-				 */
+				auto st = RUN(form_args.at(form_arg_num));
 
 				/*弹出作用域*/
 				manager->popScope();
@@ -420,7 +398,7 @@ namespace stamon::vm {
 					return RetStatus(RetStatusNor, st.retval);
 				}
 				//无返回值，返回rst（即null）
-				return RetStatus(RetStatusNor, RightVariablePtr(
+				return RetStatus(RetStatusNor, RightValue(
 												manager->MallocObject
 														 <datatype::NullType>()
 											   )
@@ -442,19 +420,19 @@ namespace stamon::vm {
 					}
 				}
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			RetStatus runDefVar(ast::AstNode* node) {
-				auto val = RUN(node->Children()->at(1));
+				auto st = RUN(node->Children()->at(1));
 				manager->NewVariable(
 				    (
 				        (ast::AstLeaf*)node->Children()->at(0)
 				    )
 				    ->getVal(),
-				    val.retval->data
+				    st.retval.getVal()
 				);
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			datatype::MethodType* runDefMethod(
@@ -471,7 +449,7 @@ namespace stamon::vm {
 					return NULL;
 				}
 
-				auto func = (datatype::MethodType*)st.retval->data;
+				auto func = (datatype::MethodType*)st.retval.getVal();
 
 				func->id = iden;
 				func->container = container;
@@ -489,13 +467,13 @@ namespace stamon::vm {
 
 				auto st = RUN(node->Children()->at(1));
 
-				auto func = (datatype::MethodType*)st.retval->data;
+				auto func = (datatype::MethodType*)st.retval.getVal();
 
 				func->id = iden;
 
 				manager->NewVariable(iden, func);
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			RetStatus runDefClass(ast::AstNode* node) {
@@ -505,11 +483,11 @@ namespace stamon::vm {
 				            ->getVal();
 				auto st = RUN(node->Children()->at(1));
 
-				auto cls = (datatype::ClassType*)st.retval->data;
+				auto cls = (datatype::ClassType*)st.retval.getVal();
 
 				manager->NewVariable(iden, cls);
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			RetStatus runAnonClass(ast::AstNode* node) {
@@ -521,7 +499,7 @@ namespace stamon::vm {
 
 				return RetStatus(
 				           RetStatusNor,
-				           RightVariablePtr(rst)
+				           RightValue(rst)
 				       );
 			}
 
@@ -536,7 +514,7 @@ namespace stamon::vm {
 
 				return RetStatus(
 				           RetStatusNor,
-				           RightVariablePtr(rst)
+				           RightValue(rst)
 				       );
 			}
 
@@ -551,7 +529,7 @@ namespace stamon::vm {
 
 				RetStatus list_st = RUN(node->Children()->at(1));
 
-				datatype::DataType* list_dt = list_st.retval->data;
+				datatype::DataType* list_dt = list_st.retval.getVal();
 
 				OPND_PUSH(list_dt)
 
@@ -575,7 +553,7 @@ namespace stamon::vm {
 					if(st.status==RetStatusBrk) {
 						manager->popScope();
 						OPND_POP	//弹出list_dt
-						return RetStatus(RetStatusNor, NullVariablePtr());
+						return RetStatus(RetStatusNor, NullValue());
 					}
 
 					if(st.status==RetStatusRet) {
@@ -590,7 +568,7 @@ namespace stamon::vm {
 
 				OPND_POP	//弹出list_dt
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			RetStatus runWhileStatement(ast::AstNode* node) {
@@ -598,7 +576,7 @@ namespace stamon::vm {
 
 				RetStatus cond_st = RUN(node->Children()->at(0));
 
-				datatype::DataType* cond = cond_st.retval->data;
+				datatype::DataType* cond = cond_st.retval.getVal();
 
 				OPND_PUSH(cond)
 
@@ -610,7 +588,7 @@ namespace stamon::vm {
 					if(st.status==RetStatusBrk) {
 						OPND_POP;	//弹出cond
 						manager->popScope();
-						return RetStatus(RetStatusNor, NullVariablePtr());
+						return RetStatus(RetStatusNor, NullValue());
 					}
 					if(st.status==RetStatusRet) {
 						OPND_POP;	//弹出cond
@@ -622,7 +600,7 @@ namespace stamon::vm {
 					manager->popScope();
 
 					RetStatus cond_st = RUN(node->Children()->at(0));
-					cond = cond_st.retval->data;
+					cond = cond_st.retval.getVal();
 
 					OPND_PUSH(cond)
 					manager->pushScope();
@@ -631,7 +609,7 @@ namespace stamon::vm {
 				OPND_POP	//弹出cond
 				manager->popScope();
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 			RetStatus runIfStatement(ast::AstNode* node) {
@@ -639,7 +617,7 @@ namespace stamon::vm {
 
 				RetStatus cond_st = RUN(node->Children()->at(0));
 
-				datatype::DataType* cond = cond_st.retval->data;
+				datatype::DataType* cond = cond_st.retval.getVal();
 
 				OPND_PUSH(cond)
 
@@ -665,7 +643,7 @@ namespace stamon::vm {
 
 				} else {
 					//直接略过本代码块
-					st = RetStatus(RetStatusNor, NullVariablePtr());
+					st = RetStatus(RetStatusNor, NullValue());
 				}
 
 				OPND_POP	//弹出cond
@@ -706,7 +684,7 @@ namespace stamon::vm {
 				OPND_POP;
 				OPND_POP;
 
-				return RetStatus(RetStatusNor, NullVariablePtr());
+				return RetStatus(RetStatusNor, NullValue());
 			}
 
 
@@ -719,22 +697,22 @@ namespace stamon::vm {
 				//如果是赋值表达式
 
 				//先得出左右两式
-				VariablePtr left_value = runAst(node->Children()->at(0))
-				                       .retval;
+				ValueRef left_value = runAst(node->Children()->at(0))
+				                      .retval;
 				CE
 
-				VariablePtr right_value = runAst(node->Children()->at(1))
-				                        .retval;
+				ValueRef right_value = runAst(node->Children()->at(1))
+				                       .retval;
 				CE
 
 				if(expr_node->ass_type==c::TokenAssign) {
 					//直接赋值
-					left_value->data = right_value->data;
+					left_value.setVal(right_value.getVal());
 					return RetStatus(RetStatusNor, left_value);
 				}
 
-				OPND_PUSH(left_value->data);
-				OPND_PUSH(right_value->data);
+				OPND_PUSH(left_value.getVal());
+				OPND_PUSH(right_value.getVal());
 
 				//特判错误情况
 
@@ -743,7 +721,7 @@ namespace stamon::vm {
 						expr_node->ass_type==c::TokenDivAss
 						|| expr_node->ass_type==c::TokenModAss
 					)
-					&& typecalculator.toBool(right_value->data)==false
+					&& typecalculator.toBool(right_value.getVal())==false
 				) {
 					//除数为0
 					THROW(exception::astrunner::ZeroDivisionError(POSITION));
@@ -761,7 +739,9 @@ namespace stamon::vm {
 				}
 
 				if(typecalculator.checkBinaryOperandType(
-									left_value->data, optype, right_value->data
+									left_value.getVal(),
+									optype,
+									right_value.getVal()
 								  )
 					==false
 				) {
@@ -771,7 +751,7 @@ namespace stamon::vm {
 						::astrunner
 						::TypeError(
 							POSITION,
-							getDataTypeName(left_value->data->getType())
+							getDataTypeName(left_value.getVal()->getType())
 						)
 					);
 					CE;
@@ -779,11 +759,12 @@ namespace stamon::vm {
 
 				//开始运算
 
-				left_value->data = typecalculator.BinaryOperate(
-											left_value->data,
+				left_value.setVal(typecalculator.BinaryOperate(
+											left_value.getVal(),
 											optype,
-											right_value->data
-								   );
+											right_value.getVal()
+								   )
+				);
 				
 				OPND_POP;
 				OPND_POP;
@@ -793,9 +774,8 @@ namespace stamon::vm {
 			}
 
 			RetStatus runLeftValue(ast::AstNode* node) {
-				auto lv_node = (ast::AstLeftValue*)node;
-				//获取标识符
-				VariablePtr lvalue = LeftVariablePtr(
+
+				ValueRef lvalue = LeftValue(
 											manager->getVariable(
 											(
 											(ast::AstLeaf*)
@@ -808,7 +788,7 @@ namespace stamon::vm {
 				for(int i=1,len=node->Children()->size(); i<len; i++) {
 					//分析后缀
 					lvalue = runPostfix(
-					             node->Children()->at(i), lvalue->data
+					             node->Children()->at(i), lvalue.getVal()
 					         )
 					         .retval;
 					CE
@@ -817,11 +797,11 @@ namespace stamon::vm {
 			}
 
 			RetStatus runBreak(ast::AstNode* node) {
-				return RetStatus(RetStatusBrk, NullVariablePtr());
+				return RetStatus(RetStatusBrk, NullValue());
 			}
 
 			RetStatus runContinue(ast::AstNode* node) {
-				return RetStatus(RetStatusCon, NullVariablePtr());
+				return RetStatus(RetStatusCon, NullValue());
 			}
 
 			RetStatus runBinary(ast::AstNode* node) {
@@ -836,7 +816,7 @@ namespace stamon::vm {
 				//获取运算数
 
 				RetStatus left_st = RUN(bin_node->Children()->at(0));
-				datatype::DataType* left = left_st.retval->data;
+				datatype::DataType* left = left_st.retval.getVal();
 				OPND_PUSH(left);
 
 
@@ -848,7 +828,7 @@ namespace stamon::vm {
 					OPND_POP;
 					return RetStatus(
 						RetStatusNor,
-						RightVariablePtr(
+						RightValue(
 							manager->MallocObject<datatype::IntegerType>(0)
 						)
 					);
@@ -861,14 +841,14 @@ namespace stamon::vm {
 					OPND_POP;
 					return RetStatus(
 						RetStatusNor,
-						RightVariablePtr(
+						RightValue(
 							manager->MallocObject<datatype::IntegerType>(1)
 						)
 					);
 				}
 
 				RetStatus right_st = RUN(bin_node->Children()->at(1));
-				datatype::DataType* right = right_st.retval->data;
+				datatype::DataType* right = right_st.retval.getVal();
 				OPND_PUSH(right);
 
 				//先特判运算符和运算类型是否合法
@@ -928,7 +908,7 @@ namespace stamon::vm {
 				OPND_POP;
 				OPND_POP;
 
-				return RetStatus(RetStatusNor, RightVariablePtr(rst));
+				return RetStatus(RetStatusNor, RightValue(rst));
 
 			}
 
@@ -953,7 +933,7 @@ namespace stamon::vm {
 
 					OPND_POP;
 
-					return RetStatus(RetStatusNor, RightVariablePtr(quark));
+					return RetStatus(RetStatusNor, RightValue(quark));
 				}
 
 				//如果是单目运算符
@@ -990,7 +970,7 @@ namespace stamon::vm {
 
 				OPND_POP;
 
-				return RetStatus(RetStatusNor, RightVariablePtr(rst));
+				return RetStatus(RetStatusNor, RightValue(rst));
 
 			}
 
@@ -1029,7 +1009,7 @@ namespace stamon::vm {
 					}
 
 					return RetStatus(
-					           RetStatusNor, LeftVariablePtr(
+					           RetStatusNor, LeftValue(
 									((datatype::ObjectType*)src)	//类对象
 									->getVal()	//获取成员表
 									.get(member_id)	//获取成员
@@ -1061,9 +1041,7 @@ namespace stamon::vm {
 					                           ->at(0);
 					RetStatus st = RUN(expr);
 
-					VariablePtr index_var = st.retval;
-
-					datatype::DataType* index_dt = index_var->data;
+					datatype::DataType* index_dt = st.retval.getVal();
 
 					CDT(index_dt, datatype::IntegerType)
 
@@ -1076,10 +1054,10 @@ namespace stamon::vm {
 
 						if(index<0 ||index>=list.size()) {
 							THROW(exception::astrunner::IndexError(POSITION));
-							return RetStatus(RetStatusErr, NullVariablePtr());
+							return RetStatus(RetStatusErr, NullValue());
 						}
 
-						return RetStatus(RetStatusNor, LeftVariablePtr(
+						return RetStatus(RetStatusNor, LeftValue(
 															list[index]
 													)
 										);
@@ -1090,13 +1068,13 @@ namespace stamon::vm {
 
 						if(index<0 ||index>=val.length()) {
 							THROW(exception::astrunner::IndexError(POSITION));
-							return RetStatus(RetStatusErr, NullVariablePtr());
+							return RetStatus(RetStatusErr, NullValue());
 						}
 
 						String::char_type carr[2] = {val[index], '\0'};
 						String index_str(carr);
 
-						return RetStatus(RetStatusNor, RightVariablePtr(
+						return RetStatus(RetStatusNor, RightValue(
 								manager->MallocObject<datatype::StringType>(
 									index_str
 								)
@@ -1139,7 +1117,7 @@ namespace stamon::vm {
 
 					OPND_POP
 
-					return RetStatus(RetStatusNor, RightVariablePtr(obj_dt));
+					return RetStatus(RetStatusNor, RightValue(obj_dt));
 
 				}
 
@@ -1163,7 +1141,7 @@ namespace stamon::vm {
 				}
 
 				THROW(exception::astrunner::PostfixError(POSITION));
-				return RetStatus(RetStatusErr, NullVariablePtr());
+				return RetStatus(RetStatusErr, NullValue());
 			}
 
 			RetStatus runArrayLiteral(ast::AstNode* node) {
@@ -1172,7 +1150,7 @@ namespace stamon::vm {
 				//获得长度
 				RetStatus st = RUN(literal->Children()->at(0));
 
-				datatype::DataType* length = st.retval->data;
+				datatype::DataType* length = st.retval.getVal();
 				CDT(length, datatype::IntegerType)
 
 				if(((datatype::IntegerType*)length)->getVal()<0) {
@@ -1183,7 +1161,7 @@ namespace stamon::vm {
 
 				OPND_PUSH(length)
 
-				VariablePtr rst_var = RightVariablePtr(
+				ValueRef rst_var = RightValue(
 				    manager->MallocObject<datatype::SequenceType>(
 				        ((datatype::IntegerType*)length)->getVal()
 				    )
@@ -1196,7 +1174,7 @@ namespace stamon::vm {
 				    i<len;
 				    i++
 				) {
-					((datatype::SequenceType*)rst_var->data)->sequence[i]
+					((datatype::SequenceType*)rst_var.getVal())->sequence[i]
 					    = new Variable(
 					    manager->MallocObject<datatype::NullType>()
 					);
@@ -1221,13 +1199,13 @@ namespace stamon::vm {
 				) {
 					RetStatus st = RUN(literal->Children()->at(i));
 
-					datatype::DataType* item = st.retval->data;
+					datatype::DataType* item = st.retval.getVal();
 					OPND_PUSH(item)
 					content.add(new Variable(item));
 				}
 
 
-				VariablePtr rst_var = RightVariablePtr(
+				ValueRef rst_var = RightValue(
 				    manager->MallocObject<datatype::SequenceType>(
 				        content
 				    )
@@ -1252,21 +1230,21 @@ namespace stamon::vm {
 
 				if(index>=tabconst.size()) {
 					THROW(exception::astrunner::ConstantsError(POSITION));
-					return RetStatus(RetStatusErr, NullVariablePtr());
+					return RetStatus(RetStatusErr, NullValue());
 				}
 
 				datatype::DataType* rst = tabconst[index];
 
 				CDT(rst, ir::IdenConstType)
 
-				return RetStatus(RetStatusNor, RightVariablePtr(rst));
+				return RetStatus(RetStatusNor, RightValue(rst));
 			}
 
 			RetStatus runLeaf(ast::AstNode* node) {
 				int index = ((ast::AstLeaf*)node)->getVal();
 				if(index>=tabconst.size()) {
 					THROW(exception::astrunner::ConstantsError(POSITION));
-					return RetStatus(RetStatusErr, NullVariablePtr());
+					return RetStatus(RetStatusErr, NullValue());
 				}
 
 				datatype::DataType* rst = tabconst[index];
@@ -1275,21 +1253,21 @@ namespace stamon::vm {
 					//标识符
 
 					return RetStatus(
-					           RetStatusNor, LeftVariablePtr(
+					           RetStatusNor, LeftValue(
 												manager->getVariable(index)
 											 )
 					       );
 				}
 
 				return RetStatus(
-				           RetStatusNor, RightVariablePtr(rst)
+				           RetStatusNor, RightValue(rst)
 				       );
 			}
 
 			RetStatus runNull(ast::AstNode* node) {
 				return RetStatus(
 				           RetStatusNor,
-				           RightVariablePtr(
+				           RightValue(
 				               manager->MallocObject<datatype::NullType>()
 				           )
 				       );
@@ -1307,13 +1285,20 @@ namespace stamon::vm {
 	}
 
 	inline String AstRunner::getExecutePosition() {
-		if (RunningFileName.empty() && RunningLineNo == -1) {
-			// 字节码中被没有调试信息，即被字节码被strip过
+		if (RunningNode==NULL) {
 			return String("");
-		} else {
-			return String("at \"") + RunningFileName + String("\": ")
-				+ toString(RunningLineNo) + String(": ");
 		}
+
+		const String& filename = RunningNode->filename;
+		int lineno = RunningNode->lineNo;
+
+		if(filename.empty() && lineno == -1) {
+			//字节码中被没有调试信息，即被字节码被strip过
+			return String("");
+		}
+
+		return String("at \"") + filename + String("\": ")
+			   + toString(lineno) + String(": ");
 	}
 } //namespace stamon::vm
 
